@@ -6,16 +6,19 @@ even when one of them is broken or missing.
 from __future__ import annotations
 
 import argparse
+import errno
 import csv
 import io
 import json
 import os
 import re
+import shutil
 import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 from pathlib import Path
@@ -96,7 +99,13 @@ def _err(msg: str) -> None:
 
 
 def _out(text: str = "") -> None:
-    print(text, flush=True)
+    try:
+        print(text, flush=True)
+    except OSError as e:
+        # The reader went away (`llmtap stats | head`): Windows reports EINVAL where POSIX says EPIPE.
+        if isinstance(e, BrokenPipeError) or e.errno in (errno.EPIPE, errno.EINVAL):
+            raise BrokenPipeError(errno.EPIPE, "stdout closed") from None
+        raise
 
 
 def _color_out() -> bool:
@@ -119,8 +128,8 @@ _OVERRIDE_MAP: dict[str, str] = {
     "loop_threshold": "loop_threshold", "loop_window": "loop_window_s",
     "timeout": "upstream_timeout_s",
     "keys_only": "keys_only", "allow_real_keys": "allow_real_keys", "leak_check": "leak_check", "leak_files": "leak_files",
-    "max_request_kb": "max_request_kb", "budget_warn": "budget_warn", "notify": "notify",
-    "dashboard_writes": "dashboard_writes",
+    "max_request_kb": "max_request_kb", "max_call_usd": "max_call_usd", "budget_warn": "budget_warn", "notify": "notify",
+    "dashboard_writes": "dashboard_writes", "auto_cache": "auto_cache",
 }
 
 
@@ -145,6 +154,9 @@ def _proxy_parent() -> argparse.ArgumentParser:
     g.add_argument("--cache", action="store_const", const=True, default=S, help="serve identical requests from a local cache")
     g.add_argument("--no-cache", dest="cache", action="store_const", const=False, default=S, help="disable the cache")
     g.add_argument("--cache-ttl", type=int, default=S, metavar="SECS", help="cache entry lifetime (0 = forever)")
+    g.add_argument("--auto-cache", action="store_const", const=True, default=S,
+                   help="add Anthropic prompt-cache breakpoints to requests that have none (system prompt, tools, "
+                        "conversation); requests that set cache_control themselves are left alone")
     g.add_argument("--cassette", default=S, metavar="FILE", help="record/replay a .jsonl cassette (VCR for LLMs)")
     g.add_argument("--mode", choices=["record", "replay", "auto"], default=S, help="cassette mode (default auto)")
     g.add_argument("--allow-miss", action="store_const", const=True, default=S,
@@ -156,6 +168,8 @@ def _proxy_parent() -> argparse.ArgumentParser:
     g.add_argument("--budget-session", type=float, default=S, metavar="USD", help="refuse calls once this run's spend reaches this")
     g.add_argument("--loop-threshold", type=int, default=S, metavar="N", help="block an identical request seen N times...")
     g.add_argument("--loop-window", type=int, default=S, metavar="SECS", help="...within this window (default 60)")
+    g.add_argument("--max-call-usd", type=float, default=S, metavar="USD",
+                   help="refuse a single call likely to cost more than this (input + up to 4k output; 0 = off)")
     g.add_argument("--budget-warn", default=S, metavar="PCTS",
                    help="warn when a budget or stored-key cap reaches these percentages (default 50,80,95; '' = off)")
     g.add_argument("--notify", action="store_const", const=True, default=S,
@@ -177,20 +191,72 @@ def _proxy_parent() -> argparse.ArgumentParser:
     return p
 
 
+_HELP_GROUPS: list[tuple[str, list[str]]] = [
+    ("Start", ["wrap", "serve", "demo", "env"]),
+    ("Spend less", ["optimize", "xray", "whatif", "stats", "report"]),
+    ("Look at traffic", ["ls", "show", "tail", "export"]),
+    ("Keep secrets safe", ["keys", "scan", "canary"]),
+    ("Coding agents", ["mcp", "statusline"]),
+    ("Setup", ["doctor", "prices", "clear", "version"]),
+]
+_HELP_EXAMPLES = [
+    ("llmtap demo", "see it with fake traffic, no API keys needed"),
+    ("llmtap wrap -- python agent.py", "record one run and print what it cost"),
+    ("llmtap wrap --auto-cache -- python agent.py", "the same, adding prompt caching where it's missing"),
+    ("llmtap optimize", "where your spend can shrink, with the fix for each"),
+    ("claude mcp add llmtap -- llmtap mcp", "let Claude Code ask llmtap what it spent"),
+]
+
+
+class _TopParser(argparse.ArgumentParser):
+    """The top-level parser: commands grouped by what you want to do, then a few examples."""
+
+    def format_help(self) -> str:
+        from llmtap import term
+        color = term.color_enabled(sys.stdout)
+        sub = next((a for a in self._actions if isinstance(a, argparse._SubParsersAction)), None)
+        helps = {a.dest: a.help or "" for a in (sub._choices_actions if sub else [])}
+        width = max(10, max((len(n) for n in helps), default=10) + 2)
+        cols = min(shutil.get_terminal_size((100, 24)).columns, 110)
+        lines = [term.paint("llmtap", "bold", color=color) + f" {__version__} · " + (self.description or ""), "",
+                 "usage: llmtap <command> [options]      llmtap <command> --help for its options", ""]
+        seen: set[str] = set()
+        groups = list(_HELP_GROUPS)
+        rest = [n for n in helps if n not in {c for _, cs in groups for c in cs}]
+        if rest:
+            groups.append(("More", rest))
+        for title, names in groups:
+            names = [n for n in names if n in helps and n not in seen]
+            if not names:
+                continue
+            lines.append(term.paint(title, "bold", color=color))
+            for n in names:
+                seen.add(n)
+                body = textwrap.wrap(helps[n], max(30, cols - width - 3)) or [""]
+                lines.append(f"  {term.paint(n.ljust(width), 'cyan', color=color)}{body[0]}")
+                lines += [" " * (width + 2) + more for more in body[1:]]
+            lines.append("")
+        lines.append(term.paint("Examples", "bold", color=color))
+        ex_w = max(len(c) for c, _ in _HELP_EXAMPLES) + 3
+        lines += [f"  {c.ljust(ex_w)}{term.paint(d, 'dim', color=color)}" for c, d in _HELP_EXAMPLES]
+        lines += ["", "Docs: https://github.com/AshishAgrawal101/llmtap#readme", ""]
+        return chr(10).join(lines)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the full argparse tree."""
     db = _db_parent()
     px = _proxy_parent()
-    parser = argparse.ArgumentParser(
+    parser = _TopParser(
         prog="llmtap",
-        description="The flight recorder & firewall for LLM apps: record, price, cache, replay, guard and budget every LLM call.",
+        description="see, cut and guard what your LLM apps and coding agents spend",
         epilog="Quick start:  llmtap wrap -- python my_agent.py      |  llmtap serve  then  eval \"$(llmtap env)\"",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("-V", "--version", action="version", version=f"llmtap {__version__}")
     parser.add_argument("--db", metavar="PATH", default=S, help=argparse.SUPPRESS)
     parser.add_argument("--config", metavar="FILE", default=S, help=argparse.SUPPRESS)
-    sub = parser.add_subparsers(dest="command", metavar="<command>")
+    sub = parser.add_subparsers(dest="command", metavar="<command>", parser_class=argparse.ArgumentParser)
 
     def add(name: str, help: str, parents: list[argparse.ArgumentParser] | None = None, **kw: Any) -> argparse.ArgumentParser:
         sp = sub.add_parser(name, help=help, description=help, parents=parents or [], **kw)
@@ -241,10 +307,22 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("filter", nargs="?", default=None)
     sp.add_argument("--json", action="store_true")
 
-    sp = add("scan", "scan files/stdin for secrets (exit 1 if any found)")
-    sp.add_argument("files", nargs="*", default=[], metavar="FILE", help="files to scan, or - for stdin (default stdin)")
+    sp = add("scan", "scan files, folders or stdin for secrets (exit 1 if any found)")
+    sp.add_argument("files", nargs="*", default=[], metavar="PATH",
+                    help="files or folders to scan (. for the repository), or - for stdin (default stdin)")
     sp.add_argument("--pii", action="store_true", help="also detect emails, phones, credit cards")
     sp.add_argument("--json", action="store_true")
+    sp.add_argument("--no-own-secrets", dest="own_secrets", action="store_false",
+                    help="only use the patterns; don't look for your own .env values, stored keys and canaries")
+    sp.add_argument("--env-file", action="append", default=[], metavar="FILE",
+                    help="where your secrets are (repeatable; default: .env and .env.* in this folder)")
+    sp.add_argument("--no-env", dest="env", action="store_false",
+                    help="don't look for secret-looking environment variables (CI secrets)")
+    sp.add_argument("--exclude", action="append", default=[], metavar="GLOB",
+                    help="skip matching files, e.g. 'tests/fixtures/*' (repeatable)")
+    sp.add_argument("--all", action="store_true",
+                    help="in a git repository, also scan ignored files (default: tracked + untracked, not ignored)")
+    sp.add_argument("--max-size-kb", type=int, default=5120, metavar="KB", help="skip larger files (default 5120)")
 
     sp = add("clear", "delete all recorded exchanges", [db])
     sp.add_argument("--yes", "-y", action="store_true", help="don't ask for confirmation")
@@ -256,6 +334,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--host", default="127.0.0.1")
     sp.add_argument("--no-open", action="store_true", help="don't open a browser")
     sp.add_argument("--count", type=int, default=40, help="number of demo requests (default 40)")
+    sp.add_argument("--history", type=int, default=0, metavar="N",
+                    help="also fill the dashboard with N synthetic calls from the past week (e.g. 5000)")
     sp.add_argument("--delay", type=float, default=0.3, help="seconds between demo requests")
     sp.add_argument("--exit", action="store_true", help="exit (with a summary) once the demo traffic is done")
     sp.add_argument("--quiet", "-q", action="store_true", help="no per-request log lines")
@@ -301,6 +381,22 @@ def build_parser() -> argparse.ArgumentParser:
                     help="for the summary: 30m, 24h, 7d, today, 2026-01-31 or all (default today)")
     sp.add_argument("--top", type=int, default=5, metavar="N", help="rows per list (default 5)")
     sp.add_argument("--json", action="store_true", help="machine-readable output")
+
+    sp = add("whatif", "what your recorded calls would have cost on other models, and with a working prompt cache",
+             [db])
+    sp.add_argument("models", nargs="*", metavar="MODEL", help="models to compare (default: a sensible set)")
+    sp.add_argument("--since", type=_since_arg, default="today", metavar="WHEN",
+                    help="30m, 24h, 7d, today, 2026-01-31 or all (default today)")
+    sp.add_argument("--json", action="store_true", help="machine-readable output")
+
+    sp = add("optimize", "where your LLM spend can shrink, ranked by dollars, each with the exact fix", [db])
+    sp.add_argument("--since", type=_since_arg, default="7d", metavar="WHEN",
+                    help="30m, 24h, 7d, today, 2026-01-31 or all (default 7d)")
+    sp.add_argument("--json", action="store_true", help="machine-readable output")
+
+    sp = add("mcp", "MCP server (stdio) so Claude Code and other agents can ask llmtap about spend and cache misses",
+             [db])
+    sp.add_argument("--setup", action="store_true", help="print how to add it to Claude Code and exit")
 
     sp = add("statusline", "one line of today's spend for a status bar (Claude Code: statusLine)", [db])
     sp.add_argument("--no-color", action="store_true", help="plain text")
@@ -617,6 +713,9 @@ def cmd_wrap(args: argparse.Namespace) -> int:
         except Exception:
             spent = float(stats.get("cost_usd", 0) or 0)
         print(term.summary(stats, spent, color=color), file=sys.stderr, flush=True)
+        if not cfg.quiet and int(stats.get("requests", 0) or 0) > 0:
+            for line in _optimize_hint(tap.store, start, cfg.pricing_overrides or None, color, 2000):
+                print(line, file=sys.stderr, flush=True)
     except Exception as e:
         _err(f"could not compute summary: {e}")
     finally:
@@ -630,9 +729,13 @@ def cmd_stats(args: argparse.Namespace) -> int:
     from llmtap import term
     store = _open_store(args)
     group = args.by or "model"
+    hint_lines: list[str] = []
     try:
         st = store.stats(since=args.since, group_by=group)
         waste_usd, waste_n = _potential_savings(store, args.since)
+        if not args.json and int(st.get("requests", 0) or 0) > 0:
+            cfg = make_config(args)
+            hint_lines = _optimize_hint(store, args.since, cfg.pricing_overrides or None, _color_out())
     except ValueError as e:
         _err(str(e))
         return 2
@@ -653,7 +756,10 @@ def cmd_stats(args: argparse.Namespace) -> int:
     _out(term.summary(totals, float(st.get("cost_usd", 0) or 0), color=color, title=f"llmtap stats · {label}",
                       empty_hint=hint))
     if int(st.get("requests", 0) or 0) > 0:
-        _out(_savings_line(waste_usd, waste_n, color))
+        if not hint_lines:                 # the avoidable-spend hint already counts repeated requests
+            _out(_savings_line(waste_usd, waste_n, color))
+        for line in hint_lines:
+            _out(line)
     groups = st.get("groups") or []
     if groups:
         total_cost = float(st.get("cost_usd", 0) or 0)
@@ -680,6 +786,43 @@ def _potential_savings(store: Any, since: float | None) -> tuple[float, int]:
         return potential_savings(store, since)
     except ImportError:  # pragma: no cover
         return 0.0, 0
+
+
+def _optimize_hint(store: Any, since: float | None, overrides: dict | None, color: bool,
+                   max_requests: int = 1000) -> list[str]:
+    """One or two lines for the end of ``wrap`` / ``stats``: the avoidable spend ``llmtap optimize`` found, its
+    biggest item and fix, and what ``--auto-cache`` did. Empty when there is nothing worth saying."""
+    from llmtap import optimize, term
+    lines: list[str] = []
+    try:
+        r = optimize.analyze(store, since, overrides, max_requests=max_requests)   # a hint, kept quick
+    except Exception:
+        return lines
+    free = r.get("free") or []
+    spent = float(r.get("spent_usd") or 0)
+    if free and r["free_usd"] >= max(0.001, 0.03 * spent):
+        top = free[0]
+        pct = f" ({r['free_pct']:.0f}% of spend)" if r.get("free_pct") is not None else ""
+        where = f" in the latest {r['calls']:,} calls" if r.get("capped") else ""
+        lines.append(term.paint("✂ ", "green", color=color) + "avoidable: " +
+                     term.paint("~" + optimize.approx_usd(r["free_usd"]), "bold", "green", color=color) + where +
+                     pct + f" · biggest: {term.clean(top['title']).lower()}")
+        fix = term.clean(str(top.get("fix", "")).split("   (")[0].split(";  ")[0])
+        more = "llmtap optimize shows all of it"
+        cols = min(shutil.get_terminal_size((100, 24)).columns, 110)
+        if len(fix) + len(more) + 7 <= cols:
+            lines.append("  " + term.paint("→ " + fix, "cyan", color=color) + term.paint("   " + more, "dim", color=color))
+        else:
+            lines.append("  " + term.paint("→ " + fix, "cyan", color=color))
+            lines.append("  " + term.paint("  " + more, "dim", color=color))
+    try:
+        n_auto, read = store.auto_cache_summary(since)
+    except Exception:
+        n_auto, read = 0, 0
+    if n_auto:
+        lines.append(term.paint("⚡ ", "yellow", color=color) + f"auto-cache: breakpoints added to {n_auto:,} "
+                     f"call{'s' if n_auto != 1 else ''}, {term.fmt_tokens(read)} tokens read from the cache")
+    return lines
 
 
 def _savings_line(usd: float, n: int, color: bool) -> str:
@@ -1002,55 +1145,65 @@ def cmd_prices(args: argparse.Namespace) -> int:
     return 0
 
 
-def _line_col(text: str, offset: int) -> tuple[int, int]:
-    line = text.count("\n", 0, offset) + 1
-    col = offset - (text.rfind("\n", 0, offset) + 1) + 1
-    return line, col
+_SCAN_KINDS_EXTRA = {
+    "env_file": "A .env file your secrets come from: keep it out of git (list it in .gitignore)",
+}
+
+
+def _read_stdin_bytes() -> bytes:
+    buf = getattr(sys.stdin, "buffer", None)  # not the locale codec: scan any bytes
+    return buf.read() if buf is not None else sys.stdin.read().encode("utf-8", "replace")
 
 
 def cmd_scan(args: argparse.Namespace) -> int:
-    from llmtap import guard, term
+    from llmtap import guard, scanfiles, term
     kinds: dict[str, str] = dict(getattr(guard, "KINDS", {}) or {})
-    files = args.files or ["-"]
+    kinds.update(_SCAN_KINDS_EXTRA)
+    paths = args.files or ["-"]
     color = _color_out()
     p = lambda s, *st: term.paint(s, *st, color=color)  # noqa: E731
-    total = 0
-    report: list[dict[str, Any]] = []
-    for name in files:
-        try:
-            if name == "-":
-                buf = getattr(sys.stdin, "buffer", None)  # not the locale codec: scan any bytes
-                text = buf.read().decode("utf-8", errors="replace") if buf is not None else sys.stdin.read()
-                label = "<stdin>"
-            else:
-                with open(name, "rb") as fh:
-                    raw = fh.read()
-                # UTF-16 with a BOM (Windows PowerShell's `>`) would otherwise hide every secret behind NULs
-                utf16 = raw.startswith((b"\xff\xfe", b"\xfe\xff"))
-                text = raw.decode("utf-16" if utf16 else "utf-8-sig", errors="replace")
-                text = text.replace("\r\n", "\n").replace("\r", "\n")  # universal newlines, as before
-                label = name
-        except OSError as e:
-            _err(f"{name}: {e.strerror or e}")
-            return 2
-        findings = guard.scan_text(text, pii=args.pii)
-        total += len(findings)
-        for f in findings:
-            ln, col = _line_col(text, f.start)
-            d = f.to_dict() if hasattr(f, "to_dict") else dict(vars(f))
-            d.update({"file": label, "line": ln, "col": col})
-            report.append(d)
-            if not args.json:
-                desc = kinds.get(f.kind, "")
-                _out(f"{p(f'{label}:{ln}:{col}', 'bold')}  {p(f.kind, 'bold', 'red')}  {term.clean(f.preview)}"
-                     + (p(f"  — {desc}", "dim") if desc else ""))
+    tripwire = None
+    if args.own_secrets:
+        env_files = [Path(f) for f in args.env_file] if args.env_file else None
+        tripwire = scanfiles.make_tripwire(env_files, use_env=args.env)
+    res = scanfiles.scan_paths(paths, tripwire=tripwire, pii=args.pii, all_files=args.all,
+                               exclude=args.exclude, max_size=int(args.max_size_kb) * 1024,
+                               read_stdin=_read_stdin_bytes)
+    for e in res.errors:
+        _err(e)
+    gh = os.environ.get("GITHUB_ACTIONS") == "true" and not args.json
+    for h in res.hits:
+        desc = kinds.get(h.kind, "")
+        if gh:
+            _out(scanfiles.github_annotation(h, desc))
+        if args.json:
+            continue
+        where = f"{h.file}:{h.line}:{h.col}" if h.line else h.file
+        what = (f"{term.clean(h.source)} ({term.clean(h.preview)})" if h.source and h.preview
+                else term.clean(h.source or h.preview))
+        _out(f"{p(where, 'bold')}  {p(h.kind, 'bold', 'red')}  {what}" + (p(f"  — {desc}", "dim") if desc else ""))
     if args.json:
-        _out(json.dumps(report, indent=2))
-    elif total:
-        _out(p(f"\n⚠ {total} potential secret{'s' if total != 1 else ''} found", "bold", "red"))
+        _out(json.dumps([h.to_dict() for h in res.hits], indent=2))
     else:
-        _out(p("✓ no secrets found", "green"))
-    return 1 if total else 0
+        total = len(res.hits)
+        scanned = "" if paths == ["-"] else f" in {res.files} file{'s' if res.files != 1 else ''}"
+        if total:
+            _out(p(f"\n⚠ {total} potential secret{'s' if total != 1 else ''} found{scanned}", "bold", "red"))
+            _out(p(f"  To accept a line on purpose, add a comment containing {scanfiles.ALLOW_MARK!r} to it.",
+                   "dim"))
+        else:
+            _out(p(f"✓ no secrets found{scanned}", "green"))
+        if tripwire is not None and paths != ["-"]:
+            n = res.own_secrets
+            if n:
+                _out(p(f"  Also checked for {n} of your own secret{'s' if n != 1 else ''} (.env files, stored keys, "
+                       "environment), in plain, base64, hex, URL and JSON-escaped form.", "dim"))
+            elif os.environ.get("CI"):
+                _out(p("  No secrets of your own to look for: map your CI secrets into this step's env to check "
+                       "that none of them are in the repository.", "dim"))
+    if res.errors:
+        return 2
+    return 1 if res.hits else 0
 
 
 def cmd_clear(args: argparse.Namespace) -> int:
@@ -1101,8 +1254,13 @@ def cmd_demo(args: argparse.Namespace) -> int:
         _err(f"cannot listen on {cfg.host}:{cfg.port}: {e.strerror or e} (try --port 0)")
         return 1
     base = getattr(tap, "base_url", None) or cfg.base_url()
+    n_hist = max(0, min(int(getattr(args, "history", 0) or 0), 200000))
+    if n_hist:
+        from llmtap.demo import history
+        tap.store.record_many(history(n_hist))
     print(term.banner(cfg, base, color=term.color_enabled(sys.stdout)), flush=True)
-    print(term.paint(f"demo: fake LLM upstream at {mock.base_url} · no API keys, no network, no cost", "dim",
+    print(term.paint(f"demo: fake LLM upstream at {mock.base_url} · no API keys, no network, no cost"
+                     + (f" · {n_hist:,} synthetic calls from the past week" if n_hist else ""), "dim",
                      color=term.color_enabled(sys.stdout)), flush=True)
     stop = threading.Event()
     done = threading.Event()
@@ -1155,9 +1313,10 @@ def cmd_report(args: argparse.Namespace) -> int:
     if fmt is None:
         ext = os.path.splitext(out)[1].lower() if out and out != "-" else ""
         fmt = _REPORT_EXT.get(ext, "html")
+    cfg = make_config(args)
     store = _open_store(args)
     try:
-        data = report.build_report(store, since=args.since)
+        data = report.build_report(store, since=args.since, overrides=cfg.pricing_overrides or None)
     finally:
         store.close()
     text = {"html": report.render_html, "md": report.render_markdown, "json": report.render_json}[fmt](data)
@@ -1173,12 +1332,14 @@ def cmd_report(args: argparse.Namespace) -> int:
     except OSError as e:
         _err(f"cannot write {out}: {e.strerror or e}")
         return 1
+    from llmtap import optimize
     t, w = data["totals"], data["waste"]
+    avoid = max(float((data.get("optimize") or {}).get("free_usd") or 0), float(w["savings_usd"] or 0))
     color = _color_out()
     path = os.path.abspath(out)
     _out(f"{term.paint('✓', 'bold', 'green', color=color)} wrote {out} "
          + term.paint(f"({fmt}, {t['requests']:,} requests, {term.fmt_usd(t['cost_usd'])} spend", "dim", color=color)
-         + (term.paint(f", {term.fmt_usd(w['savings_usd'])} avoidable waste", "yellow", color=color) if w["savings_usd"] > 0 else "")
+         + (term.paint(f", ~{optimize.approx_usd(avoid)} avoidable", "yellow", color=color) if avoid > 0 else "")
          + term.paint(")", "dim", color=color))
     if fmt == "html":
         # as_uri() gives file:///C:/... on Windows and percent-encodes spaces; "file://" + path did neither.
@@ -1290,6 +1451,59 @@ def cmd_xray(args: argparse.Namespace) -> int:
     else:
         _out(xray.render_summary_text(exchanges, color=_color_out(), overrides=overrides, top=args.top))
     return 0
+
+
+def cmd_whatif(args: argparse.Namespace) -> int:
+    from llmtap import whatif
+    cfg = make_config(args)
+    overrides = cfg.pricing_overrides or None
+    store = _open_store(args)
+    try:
+        exchanges = [e for e in store.iter_light(args.since) if e.source == "upstream"]
+    finally:
+        store.close()
+    exchanges.sort(key=lambda e: e.ts)
+    if not exchanges:
+        _out("no calls in that period. Run something through llmtap first, or widen --since.")
+        return 0
+    result = whatif.compare(exchanges, args.models or None, overrides)
+    cache = whatif.cache_savings(exchanges, overrides)
+    period = "since " + time.strftime("%Y-%m-%d %H:%M", time.localtime(args.since)) if args.since else "all time"
+    if args.json:
+        _out(whatif.to_json(result, cache=cache, period=period))
+    else:
+        _out(whatif.render_text(result, cache=cache, color=_color_out(), period=period))
+    return 0
+
+
+def _period(since: float | None) -> str:
+    return "since " + time.strftime("%Y-%m-%d %H:%M", time.localtime(since)) if since else "all time"
+
+
+def cmd_optimize(args: argparse.Namespace) -> int:
+    from llmtap import optimize
+    cfg = make_config(args)
+    store = _open_store(args)
+    try:
+        r = optimize.analyze(store, args.since, cfg.pricing_overrides or None, max_requests=20000)
+    finally:
+        store.close()
+    if args.json:
+        _out(json.dumps({"period": _period(args.since), **r}, indent=2))
+    else:
+        _out(optimize.render_text(r, _period(args.since), color=_color_out()))
+    return 0
+
+
+def cmd_mcp(args: argparse.Namespace) -> int:
+    from llmtap import mcp
+    if args.setup:
+        _out(mcp.SETUP)
+        return 0
+    cfg = make_config(args)
+    from llmtap.config import llmtap_home
+    db = cfg.db_path or str(llmtap_home() / "llmtap.db")
+    return mcp.serve(db, cfg.pricing_overrides or None)
 
 
 def cmd_statusline(args: argparse.Namespace) -> int:
@@ -1420,7 +1634,8 @@ COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
 # Added later; kept apart so the core table (and tests that pin it) stay stable.
 EXTRA_COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "report": cmd_report, "doctor": cmd_doctor, "keys": cmd_keys, "canary": cmd_canary,
-    "statusline": cmd_statusline, "xray": cmd_xray,
+    "statusline": cmd_statusline, "xray": cmd_xray, "whatif": cmd_whatif, "optimize": cmd_optimize,
+    "mcp": cmd_mcp,
 }
 
 
@@ -1474,10 +1689,14 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         return 130
     except BrokenPipeError:
+        # Point stdout at devnull so the flush at exit doesn't fail a second time (the Python docs' recipe).
         try:
-            sys.stdout = open(os.devnull, "w")
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         except Exception:
-            pass
+            try:
+                sys.stdout = open(os.devnull, "w")
+            except Exception:
+                pass
         return 0
     except (ImportError, ModuleNotFoundError) as e:
         _err(f"`{args.command}` is unavailable: {e}")

@@ -6,6 +6,141 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-06
+
+llmtap 1.0: it now helps you spend less, not just see what you spent.
+
+### Added
+
+- **`llmtap optimize`**: where your LLM bill can shrink, ranked by dollars, with the exact fix for each. Free wins
+  (no quality change): prompt caching that's off, cache misses with a fixable cause, cache expiries, identical
+  requests repeated, and tool definitions sent on every call but never used. Trade-offs listed apart: a cheaper
+  model in the same family. Overlapping findings are counted once, so the total never exceeds what you spent.
+  Reads only what llmtap recorded; `--json` for scripts.
+- **`--auto-cache`** (`auto_cache = true`, `LLMTAP_AUTO_CACHE=1`): adds prompt-cache breakpoints to Anthropic
+  Messages requests that set no `cache_control`, after the system prompt (or tools) and at the conversation tail
+  once it has a few turns. Prefixes under the model's cacheable minimum are skipped, requests that manage their
+  own caching are untouched, and OpenAI / Bedrock traffic is left alone. The stored and replayed request is what
+  your app sent; calls are tagged `auto_cache`.
+- **`llmtap mcp`**: a read-only MCP server over stdio (`claude mcp add llmtap -- llmtap mcp`) with
+  `spend_summary`, `recent_requests`, `explain_request` and `optimize` tools, so an agent can see its own spend
+  and why its cache missed. No network, no writes, no keys.
+- **Savings everywhere you look**: the dashboard has a "Ways to spend less" card (press `s`) with copyable fixes
+  and a button that opens the worst cache miss in the X-ray tab; `llmtap report` (HTML and Markdown) gets the
+  same list and leads with the total avoidable spend; `llmtap wrap` ends with what the run could have saved and
+  the biggest fix; `llmtap stats` adds the same line. The unused-tools finding names the MCP servers none of
+  whose tools were called.
+- **Dashboard**: an `auto-cache` status pill, and header pills that drop whole (least useful first) on narrow
+  windows instead of spilling out of the header. Each request row shows whether its prompt was read from the
+  cache (green dot) or written to it (amber), and auto-cached requests get an `auto-cache` chip.
+- **`llmtap doctor`** reports the avoidable spend of the last 7 days and the biggest fix.
+- **`llmtap --help`** groups the commands by what you want to do (start, spend less, look at traffic, keep
+  secrets safe, coding agents, setup) and ends with runnable examples.
+- **`llmtap scan` decodes before matching**: key patterns are now found inside base64 (standard and URL-safe),
+  hex and URL-encoded text, so a base64'd `.env` pasted into a fixture is caught. Decoded images, hashes and
+  other binary noise are ignored.
+
+### Changed
+
+- **Token counts include the prompt cache**: "tokens in" on the dashboard, in the request table and in the
+  `wrap` / `stats` summary now counts cache reads and writes too, with the share read from the cache. Anthropic
+  reports cached tokens separately, so a 17k-token agent call used to show as a few hundred tokens in.
+  `llmtap stats --json` gains `cache_read_tokens` and `cache_write_tokens`.
+- **`llmtap demo --history` tells a real story**: coding-agent sessions are now actual conversations that grow
+  turn by turn (system prompt, tool definitions, tool-use history), with coffee-break cache expiries, one agent
+  that stamps the time into its system prompt, and MCP servers whose tools are never used. The X-ray card shows
+  a real system / tools / history split instead of "new input 100%", and `optimize` has something to find.
+- **Savings stay quick on big histories**: the dashboard's savings card is worked out in the background (one
+  scan at a time, last result shown meanwhile) over the most recent 1,000 calls; the `stats` / `wrap` / `doctor`
+  hints read at most 1,000-2,000 and the MCP `optimize` tool 3,000. `llmtap optimize` itself reads up to 20,000
+  and says so in its header when it stops early.
+- **Savings read the same everywhere**: `stats`, `doctor`, `report` and the dashboard show estimates in cents
+  (`~$0.80`, not `$0.7980`) and say "in the latest N calls" when they looked at less than the whole period.
+  `stats` no longer prints a second, smaller duplicate-request total next to the avoidable-spend line, and the
+  line `report` prints after writing counts every fix, not only repeated requests. The report's token card
+  includes the prompt cache, like the dashboard and `stats`. Long `optimize` details wrap to the terminal.
+- **Dashboard on phones**: the header buttons no longer overlap, savings details wrap instead of being cut off,
+  and all five tabs of a request fit on one line.
+
+### Fixed
+
+- `llmtap stats | head` (or any command piped into something that stops reading) on Windows exited with a
+  traceback; it now exits quietly, as it already did on macOS and Linux.
+
+## [0.7.1] - 2026-12-04
+
+### Added
+
+- **`llmtap doctor` counts real-key refusals:** how many requests were refused in the last 30 days because they
+  carried a real API key for a provider with a stored key (or in keys-only mode), by provider, with the time of
+  the last one. It's counted from your local history, so nothing is sent anywhere. Zero for weeks means nothing
+  bypasses `llmtap wrap`; a steady count points at the tool that does. Thanks again to the r/LLMDevs commenter who
+  suggested counting them locally.
+- **A no-install way to try it:** `uvx --from llmtap-proxy llmtap demo` is now at the top of the README.
+
+## [0.7.0] - 2026-11-29
+
+### Changed
+
+- Dashboard redesign: light and dark themes (follows your OS, `t` to switch), calmer colours that only mark
+  errors, leaks and blocks, a denser request table, and charts that follow the theme.
+
+### Added
+
+- Dashboard: a command palette (Ctrl/Cmd+K), `e` / `l` to jump to the next error / leak, links that open a
+  request or tab directly (`#ex=<id>&tab=xray`, `#keys`), a "new requests" pill when you've scrolled away, and the
+  tab title flags a caught leak while the tab is in the background.
+- `llmtap demo` shows a coding-agent session whose prompt cache misses because of a timestamp in the system
+  prompt, so the X-ray tab has something to explain. Demo traffic uses current model names.
+- `llmtap demo --history N` fills the dashboard with N synthetic calls from the past week (a coding agent with
+  cached prompts, chat features, embeddings, cache hits, rate limits, a few leaks), written in one transaction.
+- Dashboard links can set the time range: `#range=7d`.
+
+### Fixed
+
+- `llmtap demo` left running no longer trips its own loop breaker: repeated demo calls stay under the limit
+  and show up as cache hits. The scripted runaway-agent burst still demonstrates the breaker.
+- The dashboard's time column no longer cuts off dates from earlier days.
+
+## [0.6.0] - 2026-11-28
+
+### Added
+
+- `llmtap scan` takes folders (`llmtap scan .`). In a git repository it scans tracked and untracked files and skips
+  ignored ones; elsewhere it skips `node_modules`, virtualenvs and caches.
+- `llmtap scan` also looks for your own secrets by exact value: `.env` values, stored keys, canaries and
+  secret-looking environment variables (CI secrets), in plain, base64, hex, URL-encoded and JSON-escaped form. A
+  tracked `.env` file is reported too.
+- GitHub Action `AshishAgrawal101/llmtap/scan`, with findings annotated on the pull request, and a pre-commit hook
+  (`id: llmtap-scan`).
+- `--exclude`, `--env-file`, `--no-env`, `--no-own-secrets`, `--all`, `--max-size-kb`, and `llmtap:allow` comments.
+
+### Changed
+
+- `llmtap scan` ignores AWS's published example keys, `...` placeholders and `llmtap-key-*` placeholders.
+
+## [0.5.0] - 2026-11-28
+
+### Added
+
+- **X-ray in the dashboard and the report**: every request has an **X-ray** tab (context split, tool and MCP bloat,
+  and the prompt-cache verdict against the previous request), the main view has a "Context X-ray · today" card, and
+  `llmtap report` has an X-ray section (where input tokens go, the largest tool definitions, cache misses by cause
+  with the $ lost). New read-only endpoints: `/_llmtap/api/exchanges/<id>/xray` and `/_llmtap/api/xray`.
+- **`llmtap whatif`**: reprices your recorded calls on other models from the token counts they actually reported
+  (no new calls), and shows what a working prompt cache would have saved, with misses split into fixable causes
+  (a timestamp in the system prompt, reordered or edited tools) and cache expiries. `--json` too.
+- **`--max-call-usd`**: refuses a single call likely to cost more than the limit (HTTP 403,
+  `llmtap_call_too_expensive`), before it's sent. The estimate counts inline images as media, not by their base64
+  length, and assumes up to 4,096 output tokens rather than the whole `max_tokens`.
+- **[docs/agents.md](docs/agents.md)**: setup for Claude Code, Codex CLI, Aider and other agents, with recommended
+  limits.
+
+### Changed
+
+- `llmtap report` applies `[pricing_overrides]` to its X-ray figures.
+- PyPI page: links to the source, docs and changelog, and better search keywords. README: a line asking for a star.
+
 ## [0.4.1] - 2026-11-25
 
 ### Changed
@@ -249,7 +384,12 @@ First public release.
 - **`llmtap demo`**: built-in mock upstream and traffic generator for trying everything without an API key.
 - Composite GitHub Action (`action.yml`) for replaying cassettes in CI.
 
-[Unreleased]: https://github.com/AshishAgrawal101/llmtap/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/AshishAgrawal101/llmtap/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/AshishAgrawal101/llmtap/compare/v0.7.1...v1.0.0
+[0.7.1]: https://github.com/AshishAgrawal101/llmtap/compare/v0.7.0...v0.7.1
+[0.7.0]: https://github.com/AshishAgrawal101/llmtap/compare/v0.6.0...v0.7.0
+[0.6.0]: https://github.com/AshishAgrawal101/llmtap/compare/v0.5.0...v0.6.0
+[0.5.0]: https://github.com/AshishAgrawal101/llmtap/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/AshishAgrawal101/llmtap/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/AshishAgrawal101/llmtap/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/AshishAgrawal101/llmtap/compare/v0.2.2...v0.3.0

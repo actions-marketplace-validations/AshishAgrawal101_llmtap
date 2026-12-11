@@ -405,3 +405,53 @@ def test_sse_one_event_then_disconnect(tap: Any, monkeypatch: pytest.MonkeyPatch
     assert ev["exchange"]["id"] == ex.id
     assert ev["exchange"]["preview"] == "What is the capital of France?"
     assert "request_body" not in ev["exchange"]  # bodies stripped before streaming
+
+
+def test_optimize_endpoint_and_auto_cache_flag(tap: Any) -> None:
+    from test_optimize import _uncached
+    tap.store.record_many(_uncached(time.time())) if hasattr(tap.store, "record_many") else [
+        tap.store.record(e) for e in _uncached(time.time())]
+    dashboard._OPT_MEMO.clear()
+    d = call(tap, "/_llmtap/api/optimize").json()
+    assert d["calls"] == 6 and d["free"][0]["id"] == "uncached_prefix" and d["auto_cache"] is False
+    assert d["free_usd"] <= d["spent_usd"] and d["capped"] is False
+    assert call(tap, "/_llmtap/api/stats").json()["config"]["auto_cache"] is False
+    tap.cfg.auto_cache = True
+    assert call(tap, "/_llmtap/api/stats").json()["config"]["auto_cache"] is True
+    # the result is reused for a short while, unless fresh is asked for
+    tap.store.record(anthropic_ex())
+    assert call(tap, "/_llmtap/api/optimize").json()["calls"] == 6
+    assert call(tap, "/_llmtap/api/optimize?fresh=1").json()["calls"] == 7
+
+
+def test_index_has_savings_card(tap: Any) -> None:
+    html = call(tap, "/_llmtap/").body.decode()
+    assert 'id="opt"' in html and "/api/optimize" in html and "auto-cache" in html
+
+
+def test_since_rejects_non_finite_numbers() -> None:
+    for raw in ("nan", "inf", "-inf", "1e999"):
+        assert dashboard._since({"since": [raw]}, default=123.0) == 123.0
+
+
+def test_optimize_answers_pending_then_the_result(tap: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    from llmtap import optimize
+    dashboard._OPT_MEMO.clear()
+    gate = threading.Event()
+    real = optimize.analyze
+
+    def slow(*a: Any, **k: Any) -> Any:
+        gate.wait(5)
+        return real(*a, **k)
+    monkeypatch.setattr(optimize, "analyze", slow)
+    monkeypatch.setattr(dashboard, "OPTIMIZE_WAIT_S", 0.05)
+    assert call(tap, "/_llmtap/api/optimize").json()["pending"] is True
+    assert call(tap, "/_llmtap/api/optimize").json()["pending"] is True     # one scan in flight, not two
+    assert len(dashboard._OPT_RUNNING) == 1
+    gate.set()
+    for _ in range(100):
+        if not dashboard._OPT_RUNNING:
+            break
+        time.sleep(0.02)
+    d = call(tap, "/_llmtap/api/optimize").json()
+    assert "pending" not in d and "calls" in d

@@ -2,11 +2,16 @@
 
 <img src="assets/logo.svg" alt="llmtap" width="360">
 
-### The flight recorder & firewall for LLM apps.
+### The flight recorder & firewall for LLM apps and coding agents.
 
-**One command. Zero code changes. Zero dependencies.**<br>
-See every LLM call live, know exactly what it cost, replay it in CI for free, and stop secrets and runaway agents before they hit the API.
+**One command. Zero code changes. Zero dependencies. Nothing leaves your machine.**<br>
+See every LLM call and what it cost, find out why your prompt cache missed, keep real API keys away from agents,
+and stop leaked secrets and runaway loops before they reach the API.
 
+[![PyPI](https://img.shields.io/pypi/v/llmtap-proxy?color=3775A9&label=pypi)](https://pypi.org/project/llmtap-proxy/)
+[![Downloads](https://img.shields.io/pypi/dm/llmtap-proxy?color=2ea44f)](https://pypistats.org/packages/llmtap-proxy)
+[![CI](https://github.com/AshishAgrawal101/llmtap/actions/workflows/ci.yml/badge.svg)](https://github.com/AshishAgrawal101/llmtap/actions/workflows/ci.yml)
+[![GitHub Marketplace](https://img.shields.io/badge/Marketplace-llmtap%20secret%20scan-2ea44f?logo=github)](https://github.com/marketplace/actions/llmtap-secret-scan)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Zero dependencies](https://img.shields.io/badge/dependencies-zero-2ea44f)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
@@ -33,20 +38,36 @@ That's the whole integration. llmtap starts a local proxy, points your app's LLM
 environment variables, runs your command, and prints what happened when it exits: every request, every token,
 every cent.
 
+| If you… | llmtap gives you |
+|---|---|
+| run **Claude Code, Codex or Aider** | what each call cost, where the tokens go, why the cache missed, a hard budget, and placeholder keys instead of real ones ([setup](docs/agents.md)) |
+| build an **LLM app** | a live dashboard of every request, guards for leaked secrets, and free offline replay of LLM calls in your tests |
+| want to **spend less** | `llmtap optimize`: ranked ways to cut the bill with the exact fix for each, and `--auto-cache` to turn on prompt caching without touching your code |
+| want to keep **secrets out of git** | `llmtap scan .` and a [GitHub Action](https://github.com/marketplace/actions/llmtap-secret-scan) that also find your own `.env` values base64- or hex-encoded |
+
 ---
 
 ## ⚡ 30-second start
 
 ```bash
-pip install llmtap-proxy      # stdlib only, nothing else gets installed; the command is `llmtap` (pipx works too)
-llmtap demo                    # fake LLM traffic + the live dashboard in your browser. No API key needed.
-llmtap wrap -- python app.py   # now do it for real with your own app
+uvx --from llmtap-proxy llmtap demo   # just looking? runs the demo without installing anything (needs uv)
+
+pip install llmtap-proxy              # stdlib only, nothing else gets installed; the command is `llmtap` (pipx works too)
+llmtap demo                           # fake LLM traffic + the live dashboard in your browser. No API key needed.
+llmtap demo --history 5000            # ...with a busy synthetic week already in it
+llmtap wrap -- python app.py          # now do it for real with your own app
 ```
 
+If llmtap saves you money or a leaked key, a ⭐ [on GitHub](https://github.com/AshishAgrawal101/llmtap) helps other
+people find it.
+
 <div align="center">
-  <img src="assets/demo.gif" alt="llmtap demo: live traffic, cache hits, a leaked key caught, a runaway loop blocked" width="900">
+  <img src="assets/demo.gif" alt="llmtap tour: the dashboard, a leaked key caught, why a coding agent's prompt cache missed, light theme" width="900">
   <br><br>
-  <img src="assets/dashboard.png" alt="The llmtap dashboard: live request feed, spend, tokens, cache hits and guard findings" width="900">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="assets/dashboard-light.png">
+    <img src="assets/dashboard.png" alt="The llmtap dashboard: spend, requests, tokens, cache savings, leaks caught, spend by model, context X-ray and the live request feed" width="900">
+  </picture>
   <br><sub>The live dashboard at <code>http://127.0.0.1:4141/_llmtap/</code>. Works offline, no CDN, no account.</sub>
 </div>
 
@@ -91,8 +112,8 @@ VCR for LLMs. Record real traffic to a `.jsonl` cassette once, then replay it in
 <tr>
 <td valign="top">
 
-**♻️ Dev response cache**<br>
-Identical requests are served from a local cache, so re-running your script while you iterate on the code around the prompt costs nothing.
+**✂️ Spend less**<br>
+`llmtap optimize` ranks every way your bill can shrink, with the fix. `--auto-cache` turns on prompt caching for you, and the dev cache makes re-runs free.
 
 </td>
 <td valign="top">
@@ -362,6 +383,13 @@ with a message telling you to re-record (`pytest --llmtap-record`). Details: [do
 
 ## 🩻 X-ray: what your coding agent sends
 
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="assets/xray-light.png">
+    <img src="assets/xray.png" alt="The X-ray tab: input split into system prompt, tool definitions, history and new input; tokens per MCP server and tool; and why the prompt cache missed (a timestamp in the system prompt)" width="900">
+  </picture>
+</div>
+
 ```bash
 llmtap wrap -- claude          # use your agent as usual, then:
 llmtap xray                    # today's summary
@@ -379,7 +407,24 @@ cache: MISS system prompt changed at char 2,629: '…ate: 2026-11-24 10:31…' -
 ```
 
 Other causes it names: the cache expired (time since the last request vs the TTL), tool definitions edited or
-reordered, the model changed, or an earlier message edited. `--json` for scripts.
+reordered, the model changed, or an earlier message edited. `--json` for scripts. The same view is in the dashboard
+(the **X-ray** tab of any request, plus a summary card) and in `llmtap report`.
+
+```bash
+llmtap whatif                                   # today's calls repriced on a set of current models
+llmtap whatif claude-sonnet-5-5 gpt-5-mini      # or the ones you name
+```
+
+```
+what if: 412 calls since today, actual $4.10 (claude-opus-5-5 x380, claude-haiku-5-5 x32)
+  claude-sonnet-5-5        $2.46   -40%
+  ...
+prompt cache: ~$1.90 lost to fixable misses (system prompt changed x14 incl. 14 timestamp/ID)
+```
+
+It uses the token counts each call actually reported, so no calls are made.
+
+Setup for Claude Code, Codex, Aider and other agents: **[docs/agents.md](docs/agents.md)**.
 
 In Claude Code, `llmtap statusline` shows today's spend, cache hit rate and the last request's size in the status
 bar: run `llmtap statusline --setup` for the settings snippet.
@@ -394,6 +439,58 @@ llmtap doctor                             # checks your setup and tells you how 
 
 The report's **waste finder** groups identical requests and tells you what `--cache` would have saved.
 See [docs/report.md](docs/report.md) and a [sample report](assets/sample-report.html).
+
+## ✂️ Spend less: `optimize` and `--auto-cache`
+
+```bash
+llmtap optimize                     # last 7 days: where the bill can shrink, ranked by dollars
+llmtap optimize --since 30d --json  # the same, for scripts
+```
+
+```text
+llmtap optimize · since 2026-11-28 09:00 · 1,412 calls · $38.20 spent
+
+Free wins, no quality change: ~$14.90 (39% of spend)
+ 1. Turn on prompt caching                 ~$9.80
+    611 Anthropic calls re-sent the same system prompt/tools (up to ~6,200 tokens) with no cache_control
+    → llmtap wrap --auto-cache -- <your command>   (or add cache_control to your system prompt)
+ 2. Fix prompt-cache misses                ~$3.10
+    14 misses: system prompt changed (14, 14 a timestamp/ID)
+    → keep timestamps, IDs and per-user text out of the system prompt;  llmtap xray 3f9a1c2e shows the worst one
+ 3. Drop tools that are never called       ~$2.00
+    9 tool definitions (~2,400 tokens per request) were sent but never called: mcp__jira__create_issue, ...
+    → turn off the jira MCP server when you don't need it: no tool from it was called (Claude Code: claude mcp remove jira)
+
+Trade-offs, test quality first:
+ - Try claude-haiku-5-5                    ~$21.40
+    → llmtap whatif claude-haiku-5-5
+```
+
+(An example week.) The same list is on the dashboard (**Ways to spend less**, press `s`) with copyable fixes and a button that opens the
+worst cache miss in the X-ray, in `llmtap report`, at the end of every `llmtap wrap` run, and under `llmtap stats`.
+It only reads what llmtap already recorded: uncached repeated prompts, cache misses with a fixable cause, cache
+expiries, identical requests, tool definitions sent on every call but never used, and a cheaper model in the same
+family (listed apart, since that one can change quality).
+
+**`--auto-cache`** fixes the biggest one for you. For Anthropic requests that set no `cache_control` at all, llmtap
+adds prompt-cache breakpoints on the way out: one after the system prompt (or the tools), and one at the end of the
+conversation once it has a few turns. It skips prefixes shorter than the model's cacheable minimum, never touches a
+request that already manages its own caching, and leaves OpenAI and Bedrock alone. What's stored and replayed is
+what your app sent; the call is tagged `auto_cache` so you can see it working in `llmtap stats --by tag:auto_cache`.
+
+```bash
+llmtap wrap --auto-cache -- python app.py     # or auto_cache = true in llmtap.toml, LLMTAP_AUTO_CACHE=1
+```
+
+## 🤖 MCP server: let your agent see its own spend
+
+```bash
+claude mcp add llmtap -- llmtap mcp
+```
+
+Then ask Claude Code "what have I spent today?" or "why did that last call miss the cache?". The server is
+read-only and local: four tools (`spend_summary`, `recent_requests`, `explain_request`, `optimize`) that read
+llmtap's database over stdio. No network, no writes, no keys. Any MCP client works; the command is `llmtap mcp`.
 
 ## ♻️ Dev cache
 
@@ -418,12 +515,50 @@ llmtap wrap --guard block --pii -- python app.py   # also emails, phone numbers,
 
 Detects AWS access & secret keys, Anthropic, OpenAI, GitHub, Slack, Stripe and Google API keys, PEM private keys,
 JWTs and generic `password=` / `api_key:`-style assignments. Previews are masked (`sk-ant-…a1b2`), so the
-dashboard never shows the full secret. It also works offline as a linter:
+dashboard never shows the full secret.
+
+### `llmtap scan`: the same check in CI and pre-commit
 
 ```bash
+llmtap scan .                        # the repository: tracked + untracked files, not ignored ones
 llmtap scan prompts/system.txt       # exit code 1 if anything is found
 git diff | llmtap scan -
 ```
+
+Besides the key patterns, `scan` looks for **your own secrets** (values in `.env`, keys stored with
+`llmtap keys add`, canaries, and secret-looking environment variables such as CI secrets) in plain, base64, hex,
+URL-encoded and JSON-escaped form. A pattern scanner can't tell that a base64 blob in a recorded API call is your
+production token; this can. It never prints the secret, only where it came from (`PAYMENTS_TOKEN from .env`).
+Key patterns are checked inside base64, hex and URL-encoded text too, so a base64'd `.env` pasted into a fixture is
+caught even when it isn't yours.
+
+```yaml
+# .github/workflows/secrets.yml
+name: secrets
+on: [push, pull_request]
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: AshishAgrawal101/llmtap-scan-action@v1
+        env:                       # optional: also fail if one of these values is anywhere in the repo
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        with:
+          args: --exclude 'tests/fixtures/*'
+```
+
+```yaml
+# .pre-commit-config.yaml
+repos:
+  - repo: https://github.com/AshishAgrawal101/llmtap
+    rev: v0.6.0
+    hooks:
+      - id: llmtap-scan
+```
+
+On GitHub, findings show up on the right line of the pull request. To keep a line on purpose, add a comment
+containing `llmtap:allow` to it.
 
 Full table of detectors: **[docs/guard.md](docs/guard.md)**
 
@@ -473,6 +608,7 @@ llmtap wrap --loop-threshold 5 --loop-window 60 -- python agent.py
 
 - **`--budget-daily USD`**: once today's upstream spend (since local midnight, across all runs sharing the same database) reaches the cap, requests get HTTP **429**.
 - **`--budget-session USD`**: the same, for spend through this proxy process only.
+- **`--max-call-usd USD`**: refuses a single call likely to cost more than this, before it's sent (one giant request with a whole repository in the context).
 - **`--loop-threshold N --loop-window W`**: once the *identical* request has been sent N times within W seconds, further copies are refused with HTTP **429**. This is the classic stuck-agent pattern, and it gets stopped in seconds instead of at 3am.
 
 Before a cap is hit you get warnings at 50, 80 and 95% (`--budget-warn 50,80,95`), for the daily and session budgets
@@ -527,17 +663,20 @@ Every field, env var and flag: **[docs/configuration.md](docs/configuration.md)*
 | `llmtap report [--since 7d] [-o file]` | Self-contained HTML / Markdown / JSON cost + safety report with a waste finder |
 | `llmtap doctor [--online]` | Check your setup (port, db, env vars, SQLite) and get fix hints |
 | `llmtap prices [filter]` | Show the built-in price table |
-| `llmtap scan [file\|-]` | Scan text for secrets; exit 1 on findings |
+| `llmtap scan [path\|.\|-]` | Scan files, folders or stdin for key patterns and your own secrets; exit 1 on findings |
 | `llmtap keys [add\|limit\|remove] …` | Store API keys apps can use without seeing them, with per-key limits ([docs](docs/keys.md)) |
 | `llmtap canary [add\|list\|remove]` | Plant fake secrets in `.env`; llmtap blocks and reports them if they're ever sent ([docs](docs/what-may-leave.md#canaries)) |
 | `llmtap xray [id] [--since today] [--json]` | Context split, tool/MCP bloat and prompt-cache misses with their causes |
+| `llmtap whatif [MODEL…] [--since today]` | What your recorded calls would have cost on other models, and with a working prompt cache |
+| `llmtap optimize [--since 7d] [--json]` | Ranked ways to cut spend (caching, cache misses, duplicates, unused tools, cheaper model) with the fix for each |
+| `llmtap mcp [--setup]` | Read-only MCP server over stdio: `claude mcp add llmtap -- llmtap mcp` |
 | `llmtap statusline [--setup]` | One line of today's spend for Claude Code's status bar |
 | `llmtap clear [--yes]` | Delete recorded history |
 | `llmtap version` | Print the version |
 
 Common flags for `serve` / `wrap`: `--port --host --db --config --quiet --timeout --upstream NAME=URL[,STYLE] --cache
---no-cache --cache-ttl --cassette --mode --allow-miss --guard --pii --budget-daily --budget-session --loop-threshold
---loop-window --budget-warn --notify --keys-only --allow-real-keys --leak-check --leak-files --max-request-kb`.
+--no-cache --auto-cache --cache-ttl --cassette --mode --allow-miss --guard --pii --budget-daily --budget-session --loop-threshold
+--loop-window --max-call-usd --budget-warn --notify --keys-only --allow-real-keys --leak-check --leak-files --max-request-kb`.
 
 ---
 

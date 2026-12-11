@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import math
 import queue
+import threading
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping, Protocol
@@ -192,6 +194,8 @@ def _since(qs: dict[str, list[str]], default: float | None = None) -> float | No
         v = float(raw)
     except ValueError:
         return default
+    if not math.isfinite(v):
+        return default
     if v <= 0:
         return None
     return v if v >= 1e9 else time.time() - v
@@ -265,6 +269,7 @@ def _stats(tap: "LLMTap", qs: dict[str, list[str]]) -> dict[str, Any]:
         "guard_pii": cfg.guard_pii,
         "cache": bool(cfg.cache),
         "cache_ttl_s": cfg.cache_ttl_s,
+        "auto_cache": bool(getattr(cfg, "auto_cache", False)),
         "budget_daily_usd": cfg.budget_daily_usd,
         "budget_session_usd": cfg.budget_session_usd,
         "loop_threshold": cfg.loop_threshold,
@@ -289,6 +294,129 @@ def _timeseries(tap: "LLMTap", qs: dict[str, list[str]]) -> dict[str, Any]:
     since = _since(qs, default=time.time() - 86400) or 0.0
     bucket = _int(qs, "bucket", 3600, 1, 86400 * 31)
     return {"since": since, "bucket": bucket, "points": tap.store.timeseries(since, bucket)}
+
+
+# --------------------------------------------------------------------------------------------
+# context X-ray (read-only; the analysis lives in llmtap.xray)
+# --------------------------------------------------------------------------------------------
+
+XRAY_TOP_TOOLS = 10
+XRAY_PREV_WINDOW_S = 7200.0      # the previous request of a conversation must be at most 2 hours older
+XRAY_MAX_REQUESTS = 2000         # period summary: analyse at most the most recent N upstream requests
+
+
+def _overrides(tap: "LLMTap") -> dict | None:
+    return getattr(tap.cfg, "pricing_overrides", None) or None
+
+
+def _xray_prev(store: Any, ex: Exchange) -> Exchange | None:
+    """The request before ``ex`` in the same conversation: same provider, model and session tag, within 2 hours.
+    Mirrors ``llmtap.cli._xray_prev`` (``llmtap xray <id>``)."""
+    if not hasattr(store, "iter_light"):
+        return None
+    key = (ex.provider, ex.model, (ex.tags or {}).get("session"))
+    best = None
+    for other in store.iter_light(float(ex.ts) - XRAY_PREV_WINDOW_S):
+        if other.ts >= ex.ts or other.id == ex.id or other.source != "upstream":
+            continue
+        if (other.provider, other.model, (other.tags or {}).get("session")) != key:
+            continue
+        if best is None or other.ts > best.ts:
+            best = other
+    return best
+
+
+def _xray_exchange(tap: "LLMTap", ex: Exchange) -> dict[str, Any]:
+    """Same shape as ``llmtap xray <id> --json``: ``{breakdown, tools, servers, cache}``."""
+    from . import xray
+    overrides = _overrides(tap)
+    prev = _xray_prev(tap.store, ex)
+    return {
+        "id": ex.id,
+        "breakdown": xray.breakdown(ex, overrides),
+        "tools": xray.tool_bloat(ex, overrides)[:XRAY_TOP_TOOLS],
+        "servers": xray.tool_servers(ex, overrides),
+        "cache": xray.explain_cache(prev, ex, overrides) if prev is not None else None,
+        "prev_id": prev.id if prev is not None else None,
+    }
+
+
+def _xray_summary(tap: "LLMTap", qs: dict[str, list[str]]) -> dict[str, Any]:
+    """``summary_json`` over the upstream requests (with a body) since ``since`` (default: local midnight)."""
+    from . import xray
+    since = _since(qs, default=_local_midnight())
+    store = tap.store
+    exchanges: list[Exchange] = []
+    capped = False
+    if hasattr(store, "iter_light"):
+        for ex in store.iter_light(since):          # newest first
+            if ex.source != "upstream" or not ex.request_body:
+                continue
+            if len(exchanges) >= XRAY_MAX_REQUESTS:
+                capped = True
+                break
+            exchanges.append(ex)
+    exchanges.sort(key=lambda e: e.ts)
+    out = xray.summary_json(exchanges, _overrides(tap), top=XRAY_TOP_TOOLS)
+    out["since"] = since
+    out["capped"] = capped
+    out["max_requests"] = XRAY_MAX_REQUESTS
+    return out
+
+
+OPTIMIZE_MAX_REQUESTS = 1000      # the savings card analyses at most the most recent N successful calls
+OPTIMIZE_TTL_S = 300.0            # ...reuses a result for this long (it is a whole-week scan)...
+OPTIMIZE_WAIT_S = 3.0             # ...and on a cold start waits this long before answering "still working"
+_OPT_MEMO: dict[Any, tuple[float, dict[str, Any]]] = {}
+_OPT_RUNNING: dict[Any, threading.Event] = {}
+_OPT_LOCK = threading.Lock()
+
+
+def _opt_run(tap: "LLMTap", since: float | None, key: Any, done: threading.Event) -> None:
+    from . import optimize
+    try:
+        out = optimize.analyze(tap.store, since, _overrides(tap), max_requests=OPTIMIZE_MAX_REQUESTS)
+        out["since"] = since
+        out["auto_cache"] = bool(getattr(tap.cfg, "auto_cache", False))
+        with _OPT_LOCK:
+            if len(_OPT_MEMO) > 16:
+                _OPT_MEMO.clear()
+            _OPT_MEMO[key] = (time.time(), out)
+    except Exception:  # pragma: no cover - analyze never raises; a broken store just leaves no card
+        pass
+    finally:
+        with _OPT_LOCK:
+            _OPT_RUNNING.pop(key, None)
+        done.set()
+
+
+def _optimize(tap: "LLMTap", qs: dict[str, list[str]]) -> dict[str, Any]:
+    """``llmtap optimize`` for the dashboard's savings card (default: the last 7 days).
+
+    The scan runs on one background thread per window (never two at once). A stale result is answered straight
+    away while a newer one is worked out; with nothing cached yet the request waits a few seconds, then answers
+    ``pending`` and the page asks again."""
+    since = _since(qs, default=time.time() - 7 * 86400)
+    key = (id(tap), None if since is None else int(since // 600))
+    fresh = _first(qs, "fresh") is not None
+    with _OPT_LOCK:
+        hit = _OPT_MEMO.get(key)
+        if hit and not fresh and time.time() - hit[0] < OPTIMIZE_TTL_S:
+            return hit[1]
+        done = _OPT_RUNNING.get(key)
+        if done is None:
+            done = _OPT_RUNNING[key] = threading.Event()
+            threading.Thread(target=_opt_run, args=(tap, since, key, done), name="llmtap-optimize",
+                             daemon=True).start()
+    if hit and not fresh:
+        return hit[1]
+    done.wait(OPTIMIZE_WAIT_S)
+    with _OPT_LOCK:
+        hit = _OPT_MEMO.get(key)
+    if hit:                       # the new result, or the last one if it is still being worked out
+        return hit[1]
+    return {"pending": True, "calls": 0, "free": [], "tradeoffs": [], "since": since,
+            "auto_cache": bool(getattr(tap.cfg, "auto_cache", False))}
 
 
 def _event_payload(event: Any) -> dict[str, Any]:
@@ -489,6 +617,20 @@ def handle_internal(tap: "LLMTap", method: str, path: str, headers: Any, body: b
                 return True
             if sub == "/api/exchanges":
                 _json(respond, _exchanges(tap, qs))
+                return True
+            if sub == "/api/xray":
+                _json(respond, _xray_summary(tap, qs))
+                return True
+            if sub == "/api/optimize":
+                _json(respond, _optimize(tap, qs))
+                return True
+            if sub.startswith("/api/exchanges/") and sub.rstrip("/").endswith("/xray"):
+                ex_id = sub[len("/api/exchanges/"):].rstrip("/")[: -len("/xray")].strip("/")
+                ex = tap.store.get(ex_id) if ex_id else None
+                if ex is None:
+                    _error(respond, 404, f"exchange not found: {ex_id}")
+                    return True
+                _json(respond, _xray_exchange(tap, ex))
                 return True
             if sub.startswith("/api/exchanges/"):
                 ex_id = sub[len("/api/exchanges/"):].strip("/")
