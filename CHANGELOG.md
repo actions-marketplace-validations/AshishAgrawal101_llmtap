@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.1.2] - 2026-12-13
+
+### Fixed
+
+- **`xray` now catches tool schemas that only changed order.** When an MCP server reconnects and sends the same
+  schema with its properties, nested keys or `required` list in another order, the prompt still changes, but xray
+  used to report no change because it compared schemas with sorted keys. It now names the tool, where the order
+  changed and the order before and after, as a `tool_order_changed` cache miss. Whitespace-only differences in the
+  request body still don't count, and real edits are still reported as edits.
+
 ## [1.1.1] - 2026-12-12
 
 ### Documentation
@@ -404,7 +414,8 @@ First public release.
 - **`llmtap demo`**: built-in mock upstream and traffic generator for trying everything without an API key.
 - Composite GitHub Action (`action.yml`) for replaying cassettes in CI.
 
-[Unreleased]: https://github.com/AshishAgrawal101/llmtap/compare/v1.1.1...HEAD
+[Unreleased]: https://github.com/AshishAgrawal101/llmtap/compare/v1.1.2...HEAD
+[1.1.2]: https://github.com/AshishAgrawal101/llmtap/compare/v1.1.1...v1.1.2
 [1.1.1]: https://github.com/AshishAgrawal101/llmtap/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/AshishAgrawal101/llmtap/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/AshishAgrawal101/llmtap/compare/v0.7.1...v1.0.0
